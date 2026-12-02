@@ -1,0 +1,10 @@
+# Written by deploy.sh, holds live identifiers
+deployment-info.txt
+
+# Never commit key material
+*.pem
+*.key
+
+# Editor and OS noise
+.DS_Store
+*.swp
