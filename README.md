@@ -164,6 +164,20 @@ for evidence rather than guessing at the AZ:
 The endpoint did not change, and the row written at 09:58 was still there
 after the failover, with one more row added by the second run.
 
+The instance then stayed up for six days, which gave the backup window time to
+run unaided. The RDS event log from those days:
+
+```
+2026-12-05T03:12  Backing up DB instance / Finished DB Instance backup
+2026-12-06T03:23  Backing up DB instance / Finished DB Instance backup
+2026-12-07T03:08  Backing up DB instance / Finished DB Instance backup
+2026-12-08T03:07  Backing up DB instance / Finished DB Instance backup
+```
+
+Every run started inside the 03:00 to 04:00 window and finished within about
+six minutes. That is the automated backup claim checked against reality rather
+than against the setting that asked for it.
+
 One honest detail: in one of three failovers RDS reported the primary back in
 the same AZ afterwards. The failover itself definitely happened, because the
 event log records `Multi-AZ instance failover started` and `completed`, and the
@@ -210,7 +224,18 @@ Deleting the database takes 5 to 10 minutes and the script waits. There is no
 final snapshot. Every step reads the resource back afterwards and the script
 exits nonzero naming anything that survived, so it cannot report a clean
 teardown that did not happen. Tested against a stub in three states: all gone,
-VPC left behind, alarm left behind.
+VPC left behind, security groups left behind.
+
+The first real teardown showed why that matters. The database, subnet group,
+parameter group, subnets, alarms, secret and admin instance all went, but both
+security groups survived, which then blocked the VPC delete. The cause was a
+cycle: the database group allowed 5432 from the admin group, and the admin
+group had an egress rule to the database group, so deleting either one failed
+with a dependency violation on every attempt. The same script also never
+deleted the exported postgres log group. Both are fixed: the cleanup now
+removes both references before deleting either group, and deletes and verifies
+the log group. The second run removed everything, and the checks above confirm
+it.
 
 ## Deployment record
 
@@ -231,4 +256,4 @@ The run this repository documents, read back from the account:
 | Admin instance | `i-0bf02367ba12cf52f`, `t3.micro`, IMDSv2 required, no key pair |
 | Alarms | cpu above 80 percent, free storage below 2 GB, both `OK`, no actions |
 | Failovers run | 3, all completed, endpoint unchanged each time |
-| Teardown | Not yet run |
+| Teardown | Run on 8 December 2026. Database, subnet group, parameter group, VPC, subnets, security groups, alarms and log group removed. IAM role kept for reuse. |
