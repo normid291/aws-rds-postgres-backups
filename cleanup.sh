@@ -106,22 +106,44 @@ else
 fi
 
 say "Security groups"
-# RDS releases its network interfaces a little after the instance disappears.
-# Retry instead of guessing with a fixed sleep.
-for attempt in $(seq 1 12); do
-  for name in "$PROJECT-rds" "$PROJECT-admin"; do
-    SG=$(awsq ec2 describe-security-groups \
-      --filters "Name=group-name,Values=$name" \
-      --query 'SecurityGroups[0].GroupId')
-    if [ -n "$SG" ] && [ "$SG" != "None" ]; then
-      awsq ec2 delete-security-group --group-id "$SG" >/dev/null 2>&1 || true
-    fi
-  done
+# The two groups reference each other: the database group allows 5432 from
+# the admin group, and the admin group has an egress rule to the database
+# group. AWS refuses to delete either while the other points at it, so both
+# references have to go before either delete can succeed. Removing only one
+# leaves a deadlock that repeats on every retry.
+#
+# RDS also releases its network interfaces a little after the instance
+# disappears, so retry rather than guessing with a fixed sleep.
+for attempt in $(seq 1 20); do
+  ADMIN=$(awsq ec2 describe-security-groups \
+    --filters "Name=group-name,Values=$PROJECT-admin" \
+    --query 'SecurityGroups[0].GroupId' 2>/dev/null || true)
+  RDS=$(awsq ec2 describe-security-groups \
+    --filters "Name=group-name,Values=$PROJECT-rds" \
+    --query 'SecurityGroups[0].GroupId' 2>/dev/null || true)
+
+  if [ -n "$ADMIN" ] && [ "$ADMIN" != "None" ] \
+     && [ -n "$RDS" ] && [ "$RDS" != "None" ]; then
+    # Break both directions of the reference.
+    awsq ec2 revoke-security-group-egress --group-id "$ADMIN" \
+      --ip-permissions "[{\"IpProtocol\":\"tcp\",\"FromPort\":5432,\"ToPort\":5432,\"UserIdGroupPairs\":[{\"GroupId\":\"$RDS\"}]}]" \
+      >/dev/null 2>&1 || true
+    awsq ec2 revoke-security-group-ingress --group-id "$RDS" \
+      --ip-permissions "[{\"IpProtocol\":\"tcp\",\"FromPort\":5432,\"ToPort\":5432,\"UserIdGroupPairs\":[{\"GroupId\":\"$ADMIN\"}]}]" \
+      >/dev/null 2>&1 || true
+  fi
+  if [ -n "$ADMIN" ] && [ "$ADMIN" != "None" ]; then
+    awsq ec2 delete-security-group --group-id "$ADMIN" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$RDS" ] && [ "$RDS" != "None" ]; then
+    awsq ec2 delete-security-group --group-id "$RDS" >/dev/null 2>&1 || true
+  fi
+
   LEFT=$(awsq ec2 describe-security-groups \
     --filters "Name=tag:Project,Values=$PROJECT" \
-    --query 'length(SecurityGroups)')
-  [ "${LEFT:-0}" = "0" ] && break
-  sleep 15
+    --query 'length(SecurityGroups)' 2>/dev/null || echo "unknown")
+  [ "$LEFT" = "0" ] && break
+  [ "$LEFT" = "unknown" ] || [ "$LEFT" = "None" ] || [ -z "$LEFT" ] || sleep 15
 done
 [ "${LEFT:-0}" = "0" ] && ok "security groups gone" || bad "$LEFT security groups remain"
 
@@ -159,6 +181,18 @@ fi
 VPC_LEFT=$(awsq ec2 describe-vpcs --filters "Name=tag:Project,Values=$PROJECT" \
   --query 'length(Vpcs)')
 [ "${VPC_LEFT:-0}" = "0" ] && ok "VPC gone" || bad "VPC still exists"
+
+say "Postgres logs"
+# The exported postgres log group is a separate resource and outlives the
+# instance. Leaving it behind was a gap in the first version of this script.
+LOGGROUP="/aws/rds/instance/$DB_ID/postgresql"
+awsq logs delete-log-group --log-group-name "$LOGGROUP" >/dev/null 2>&1 || true
+if awsq logs describe-log-groups --log-group-name-prefix "$LOGGROUP" \
+  --query 'length(logGroups)' 2>/dev/null | grep -q '^[1-9]'; then
+  bad "log group $LOGGROUP still exists"
+else
+  ok "log group gone"
+fi
 
 say "Local files"
 rm -f "$ROOT/deployment-info.txt"
